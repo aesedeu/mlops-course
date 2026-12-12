@@ -1,0 +1,45 @@
+# ==============================================================================
+#  Prometheus — что и откуда собирать.
+#  Каждый job — это цель (target) внутри docker-сети (обращаемся по ИМЕНИ сервиса,
+#  а НЕ по localhost). Порты — ВНУТРЕННИЕ (контейнерные), не проброшенные на хост.
+# ==============================================================================
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  # --- сам Prometheus (self-monitoring) ---
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  # --- метрики хоста: CPU, RAM, диск, сеть ---
+  - job_name: node-exporter
+    static_configs:
+      - targets: ["node-exporter:9100"]
+
+  # --- LiteLLM отдаёт метрики прокси на /metrics (запросы, латентность, токены,
+  #     расходы). Доступ требует авторизации мастер-ключом. ---
+  - job_name: litellm
+    metrics_path: /metrics
+    authorization:
+      # Bearer — мастер-ключ LiteLLM. ДОЛЖЕН совпадать с LITELLM_MASTER_KEY в .env.
+      # (Prometheus не читает .env, поэтому значение передаётся через Compose secret.)
+      type: Bearer
+      credentials_file: /run/secrets/proxy_token
+    static_configs:
+      - targets: ["litellm:4000"]
+
+  # --- FastAPI app: метрики отдаёт prometheus_fastapi_instrumentator на /metrics ---
+  - job_name: app
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["app:8000"]
+
+  # --- Langfuse: у self-hosted Langfuse НЕТ штатного Prometheus-эндпоинта
+  #     (метрики смотрят внутри самого Langfuse UI). Оставляем job закомментированным
+  #     и честно помечаем — включать нечего. ---
+  # - job_name: langfuse
+  #   metrics_path: /api/public/metrics   # такого эндпоинта в OSS-версии нет
+  #   static_configs:
+  #     - targets: ["langfuse-web:3000"]

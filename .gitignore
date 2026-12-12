@@ -11,14 +11,11 @@ __pycache__/
 # сгенерированные модели (make init)
 model_repository/*/1/model.onnx
 model_repository/*/1/model.onnx.data
-# грейдер и эталоны ДЗ лежат в untracked/ (см. правило ниже) и в репозиторий не попадают
-# qdrant data (наполняется в рантайме)
-06_llm_gateway/qdrant_data/
 # airflow runtime
 03_compose_mlops/logs/
 
 **/untracked*
 **/*.js
 **/.DS_Store
-00_intro# локальный override для macOS (MLflow на 5050, node-exporter без rslave) — не для студентов
+00_intro
 03_compose_mlops/docker-compose.override.yml

@@ -1,0 +1,13 @@
+# Grafana автоматически подключит этот источник данных при старте (provisioning).
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    # фиксированный uid, чтобы на него ссылались JSON-дашборды
+    uid: prometheus
+    access: proxy
+    # обращаемся к Prometheus по имени сервиса и ВНУТРЕННЕМУ порту 9090
+    url: http://prometheus:9090
+    isDefault: true
+    editable: true

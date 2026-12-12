@@ -1,0 +1,350 @@
+# ==============================================================================
+#  06_llm_gateway — LLM-гейтвей + Observability + RBAC + API
+#  Стек: LiteLLM + Langfuse v3 + Qdrant + FastAPI(JWT/RBAC/ratelimit)
+#        + LangGraph(persistent checkpoints) + Prometheus/Grafana
+#
+#  Управление: make up / make down / make logs / make ps / make init / make ingest
+#  Ключ `version:` намеренно НЕ указан — современный Docker Compose его игнорирует.
+# ==============================================================================
+
+# --- переиспользуемые куски конфигурации Langfuse (общие для web и worker) -----
+x-langfuse-common: &langfuse-common
+  environment: &langfuse-env
+    # --- PostgreSQL: транзакционная БД Langfuse ---
+    DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/langfuse
+    # --- Секреты приложения ---
+    SALT: ${SALT}
+    ENCRYPTION_KEY: ${ENCRYPTION_KEY}
+    TELEMETRY_ENABLED: "false"
+    LANGFUSE_ENABLE_EXPERIMENTAL_FEATURES: "false"
+    # --- ClickHouse: аналитическое хранилище трейсов ---
+    CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+    CLICKHOUSE_URL: http://clickhouse:8123
+    CLICKHOUSE_USER: ${CLICKHOUSE_USER}
+    CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+    CLICKHOUSE_CLUSTER_ENABLED: "false"
+    # --- Redis: очередь событий между web и worker ---
+    REDIS_HOST: redis
+    REDIS_PORT: "6379"
+    # --- MinIO (S3): обязательное blob-хранилище событий Langfuse v3 ---
+    LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+    LANGFUSE_S3_EVENT_UPLOAD_REGION: auto
+    LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: ${MINIO_ROOT_USER}
+    LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD}
+    LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://minio-langfuse:9000
+    LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+    LANGFUSE_S3_EVENT_UPLOAD_PREFIX: events/
+    # --- MinIO (S3): загрузка media (картинки/аудио из трейсов) ---
+    LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: langfuse
+    LANGFUSE_S3_MEDIA_UPLOAD_REGION: auto
+    LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: ${MINIO_ROOT_USER}
+    LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD}
+    LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: http://minio-langfuse:9000
+    LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: "true"
+    LANGFUSE_S3_MEDIA_UPLOAD_PREFIX: media/
+
+services:
+  # ==========================================================================
+  #  LiteLLM — единый LLM-прокси (OpenAI-совместимый API на порту 4000)
+  # ==========================================================================
+  litellm:
+    image: ghcr.io/berriai/litellm:main-v1.81.3-stable
+    container_name: llmgw-litellm
+    restart: unless-stopped
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    ports:
+      - "127.0.0.1:4000:4000"
+    environment:
+      # ключ к настоящему провайдеру моделей
+      LOCAL_LLM_BASE_URL: ${LOCAL_LLM_BASE_URL:-http://host.docker.internal:8080/v1}
+      LOCAL_LLM_API_KEY: ${LOCAL_LLM_API_KEY:-local}
+      LOCAL_LLM_MODEL: openai/${LOCAL_LLM_MODEL:-local-model}
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      # мастер-ключ прокси (авторизация клиентов + admin UI)
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      # БД для virtual keys / бюджетов LiteLLM (prisma сам создаёт таблицы)
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/litellm
+      # интеграция трейсинга с Langfuse (ключи вписываются после создания проекта)
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY}
+      LANGFUSE_HOST: ${LANGFUSE_HOST}
+    volumes:
+      - ./litellm_config.yaml:/app/config.yaml:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness')"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # ==========================================================================
+  #  Langfuse WEB — UI и публичный API (трейсинг LLM-вызовов), порт 3000
+  # ==========================================================================
+  langfuse-web:
+    <<: *langfuse-common
+    image: langfuse/langfuse:3.120.0
+    container_name: llmgw-langfuse-web
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      <<: *langfuse-env
+      NEXTAUTH_URL: http://localhost:3000
+      NEXTAUTH_SECRET: ${NEXTAUTH_SECRET}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio-langfuse:
+        condition: service_healthy
+
+  # ==========================================================================
+  #  Langfuse WORKER — фоновая обработка событий из Redis в ClickHouse/S3
+  # ==========================================================================
+  langfuse-worker:
+    <<: *langfuse-common
+    image: langfuse/langfuse-worker:3.120.0
+    container_name: llmgw-langfuse-worker
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio-langfuse:
+        condition: service_healthy
+
+  # ==========================================================================
+  #  ClickHouse — колоночная БД для трейсов/аналитики Langfuse
+  # ==========================================================================
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8.14.39
+    container_name: llmgw-clickhouse
+    restart: unless-stopped
+    user: "101:101"
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+    ports:
+      - "127.0.0.1:8123:8123"   # HTTP-интерфейс
+      - "127.0.0.1:9009:9000"   # native-протокол (миграции Langfuse) на хосте отдан 9009
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8123/ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  # ==========================================================================
+  #  PostgreSQL — общий: БД langfuse + БД app (пользователи) + чекпоинты
+  #  LangGraph + БД litellm (virtual keys). Базы создаёт postgres-init.sh.
+  # ==========================================================================
+  postgres:
+    image: postgres:16.11-alpine
+    container_name: llmgw-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: postgres
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./config/postgres-init.sh:/docker-entrypoint-initdb.d/postgres-init.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER} -d postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  # ==========================================================================
+  #  Redis — очередь событий Langfuse (web -> worker)
+  # ==========================================================================
+  redis:
+    image: redis:7.4.7-alpine
+    container_name: llmgw-redis
+    restart: unless-stopped
+    command: ["redis-server", "--maxmemory", "512mb", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  # ==========================================================================
+  #  MinIO (для Langfuse) — S3-совместимое blob-хранилище (media/события)
+  #  Бакет langfuse создаётся при старте (mkdir в data-каталоге).
+  # ==========================================================================
+  minio-langfuse:
+    image: minio/minio:RELEASE.2025-09-07T16-13-09Z
+    container_name: llmgw-minio-langfuse
+    restart: unless-stopped
+    entrypoint: sh
+    command: -c 'mkdir -p /data/langfuse && minio server --address ":9000" --console-address ":9001" /data'
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    ports:
+      - "127.0.0.1:9002:9000"   # S3 API
+      - "127.0.0.1:9003:9001"   # веб-консоль MinIO
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  # ==========================================================================
+  #  Qdrant — векторная БД для RAG (коллекция docs_e5)
+  # ==========================================================================
+  qdrant:
+    image: qdrant/qdrant:v1.18.0
+    container_name: llmgw-qdrant
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6333:6333"   # REST + web UI (http://localhost:6333/dashboard)
+      - "127.0.0.1:6334:6334"   # gRPC
+    volumes:
+      - qdrant_storage:/qdrant/storage
+    healthcheck:
+      # у образа qdrant нет curl/wget — используем встроенную healthcheck-ручку через bash /dev/tcp
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/6333' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  # ==========================================================================
+  #  FastAPI app — RBAC + rate limit + LangGraph-агент (порт 8000)
+  # ==========================================================================
+  app:
+    build:
+      context: .
+      dockerfile: app/Dockerfile
+    container_name: llmgw-app
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      # БД пользователей app + чекпоинты LangGraph (одна и та же база app)
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/app
+      # доступ к LLM только через гейтвей LiteLLM
+      LITELLM_BASE_URL: http://litellm:4000
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      # векторная БД для RAG
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_COLLECTION: docs_e5
+      # JWT / seed-админ
+      JWT_SECRET: ${JWT_SECRET}
+      JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES}
+      ADMIN_USERNAME: ${ADMIN_USERNAME}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      # модель, которую агент дергает через LiteLLM (имя из litellm_config.yaml)
+      LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY}
+      LANGFUSE_BASE_URL: ${LANGFUSE_HOST}
+      HF_HOME: /models
+      PDF_DIR: qdrant_data
+    volumes:
+      - embedding_cache:/models
+      - ./qdrant_data:/code/qdrant_data:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+      litellm:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0) if urllib.request.urlopen('http://localhost:8000/health').status==200 else sys.exit(1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # ==========================================================================
+  #  Prometheus — сбор метрик (порт 9091 на хосте, чтобы не путать с 9090)
+  # ==========================================================================
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    secrets: [proxy_token]
+    container_name: llmgw-prometheus
+    restart: unless-stopped
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+    ports:
+      - "127.0.0.1:9091:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+
+  # ==========================================================================
+  #  Grafana — дашборды (порт 3001, т.к. 3000 занят langfuse-web)
+  # ==========================================================================
+  grafana:
+    image: grafana/grafana:12.1.1
+    container_name: llmgw-grafana
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    ports:
+      - "127.0.0.1:3001:3000"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - prometheus
+
+  # ==========================================================================
+  #  Node Exporter — метрики хоста (CPU/RAM/диск/сеть) для Prometheus
+  # ==========================================================================
+  node-exporter:
+    image: prom/node-exporter:v1.9.1
+    container_name: llmgw-node-exporter
+    restart: unless-stopped
+    # На Docker Desktop видны ресурсы Linux VM и файловая система контейнера.
+    ports:
+      - "127.0.0.1:9100:9100"
+
+volumes:
+  postgres_data:
+  clickhouse_data:
+  redis_data:
+  minio_data:
+  qdrant_storage:
+  embedding_cache:
+  prometheus_data:
+  grafana_data:
+
+secrets:
+  proxy_token:
+    environment: LITELLM_MASTER_KEY

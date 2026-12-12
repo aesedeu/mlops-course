@@ -1,0 +1,86 @@
+# ==============================================================================
+#  Конфигурация LiteLLM-прокси (монтируется в контейнер как /app/config.yaml)
+#
+#  LiteLLM превращает разрозненные провайдеры (OpenAI, Anthropic, локальные vLLM
+#  и т.д.) в ЕДИНЫЙ OpenAI-совместимый эндпоинт http://litellm:4000/v1.
+#  Наш FastAPI-агент ходит только сюда — он не знает, какой провайдер за прокси.
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+#  model_list — какие модели доступны клиентам гейтвея.
+#  model_name  — ПУБЛИЧНОЕ имя (его указывает клиент в поле "model").
+#  litellm_params.model — РЕАЛЬНАЯ модель у провайдера.
+#  os.environ/OPENAI_API_KEY — ключ берётся из переменной окружения контейнера,
+#  а не хардкодится в конфиг (это правильно и безопасно).
+# ------------------------------------------------------------------------------
+model_list:
+  - model_name: local
+    litellm_params:
+      model: os.environ/LOCAL_LLM_MODEL
+      api_base: os.environ/LOCAL_LLM_BASE_URL
+      api_key: os.environ/LOCAL_LLM_API_KEY
+
+  # --- Основная дешёвая модель для агента и RAG ---
+  - model_name: gpt-4o-mini
+    litellm_params:
+      model: openai/gpt-4o-mini
+      api_key: os.environ/OPENAI_API_KEY
+      # пример лимитов на уровне деплоя модели:
+      rpm: 500      # requests per minute
+      tpm: 200000   # tokens per minute
+
+  # --- Запасная модель ---
+  - model_name: gpt-3.5-turbo
+    litellm_params:
+      model: openai/gpt-3.5-turbo
+      api_key: os.environ/OPENAI_API_KEY
+      rpm: 500
+      tpm: 200000
+
+  # --- Группа моделей под ОДНИМ именем "chat-fast": роутинг между двумя
+  #     деплоями. Клиент просит model="chat-fast", а LiteLLM сам выбирает,
+  #     на какой деплой отправить запрос (см. router_settings ниже). ---
+  - model_name: chat-fast
+    litellm_params:
+      model: openai/gpt-4o-mini
+      api_key: os.environ/OPENAI_API_KEY
+  - model_name: chat-fast
+    litellm_params:
+      model: openai/gpt-3.5-turbo
+      api_key: os.environ/OPENAI_API_KEY
+
+# ------------------------------------------------------------------------------
+#  litellm_settings — глобальные настройки самой библиотеки LiteLLM.
+#  success_callback: ["langfuse", "prometheus"] — после КАЖДОГО успешного запроса LiteLLM
+#  отправляет трейс в Langfuse (модель, промпт, ответ, токены, стоимость,
+#  латентность). Ключи Langfuse берутся из env (LANGFUSE_PUBLIC_KEY/SECRET_KEY).
+# ------------------------------------------------------------------------------
+litellm_settings:
+  success_callback: ["langfuse", "prometheus"]
+  failure_callback: ["langfuse", "prometheus"]
+  drop_params: true          # молча выкидывать неподдерживаемые провайдером параметры
+  request_timeout: 120
+
+# ------------------------------------------------------------------------------
+#  router_settings — как балансировать запросы между деплоями с одинаковым
+#  model_name (наша группа "chat-fast").
+#    routing_strategy: simple-shuffle — случайный выбор деплоя (с учётом весов).
+#    num_retries — сколько раз повторить при ошибке (429/5xx/таймаут).
+#    allowed_fails / cooldown — временно исключить «падающий» деплой.
+# ------------------------------------------------------------------------------
+router_settings:
+  routing_strategy: simple-shuffle
+  num_retries: 2
+  timeout: 120
+  allowed_fails: 3
+  cooldown_time: 30
+
+# ------------------------------------------------------------------------------
+#  general_settings — настройки самого ПРОКСИ (сервера).
+#    master_key — главный ключ (авторизация + admin UI на :4000/ui).
+#    database_url — Postgres для хранения virtual keys, бюджетов, статистики.
+#      LiteLLM сам создаст свои таблицы (через prisma) в базе litellm.
+# ------------------------------------------------------------------------------
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
